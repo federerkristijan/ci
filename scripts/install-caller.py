@@ -162,32 +162,9 @@ def generate(root, sha, release_branches, dockerfile):
         f"    uses: {reference('vulnerability-rescan', sha)}\n"
     )
 
-    ecosystems = [("github-actions", "/")]
-
-    if npm:
-        ecosystems.append(("npm", "/"))
-
-    if python:
-        ecosystems.append(("uv", "/"))
-
-    if docker:
-        parent = Path(dockerfile).parent
-        directory = "/" if parent == Path(".") else f"/{parent}"
-        ecosystems.append(("docker", directory))
-
-    dependabot = "version: 2\nupdates:\n" + "".join(
-        f"  - package-ecosystem: {ecosystem}\n"
-        f"    directory: {json.dumps(directory)}\n"
-        "    schedule:\n"
-        "      interval: weekly\n"
-        "    open-pull-requests-limit: 5\n"
-        for ecosystem, directory in ecosystems
-    )
-
     outputs = {
         root / ".github/workflows/ci.yml": ci,
         root / ".github/workflows/vulnerability-rescan.yml": rescan,
-        root / ".github/dependabot.yml": dependabot,
     }
 
     existing = [
