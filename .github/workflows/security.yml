@@ -1,0 +1,251 @@
+name: Security CI
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  secrets:
+    name: Gitleaks secret detection
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install Gitleaks
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$(mktemp -d)"
+          asset="gitleaks_8.30.1_linux_x64.tar.gz"
+
+          curl -fsSL --retry 3 \
+            "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/$asset" \
+            -o "$asset"
+
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $asset" \
+            | sha256sum --check --strict
+
+          tar -xzf "$asset" gitleaks
+          sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
+
+      - name: Scan secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/secret-report"
+
+          printf '[extend]\nuseDefault = true\n' \
+            > "$RUNNER_TEMP/gitleaks-ci.toml"
+
+          touch "$RUNNER_TEMP/gitleaks-empty.ignore"
+
+          flags=(
+            --config "$RUNNER_TEMP/gitleaks-ci.toml"
+            --gitleaks-ignore-path "$RUNNER_TEMP/gitleaks-empty.ignore"
+            --ignore-gitleaks-allow
+            --redact=100
+            --no-banner
+          )
+
+          history=0
+          tree=0
+
+          gitleaks git "${flags[@]}" --log-opts="--all" . \
+            > "$RUNNER_TEMP/gitleaks-history.log" 2>&1 || history=$?
+
+          gitleaks dir "${flags[@]}" . \
+            > "$RUNNER_TEMP/gitleaks-tree.log" 2>&1 || tree=$?
+
+          jq -n \
+            --argjson history "$history" \
+            --argjson tree "$tree" \
+            '{historyExitCode:$history,treeExitCode:$tree}' \
+            > "$RUNNER_TEMP/secret-report/summary.json"
+
+          test "$history" -eq 0 && test "$tree" -eq 0
+
+      - name: Upload sanitized report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: secret-scan
+          path: ${{ runner.temp }}/secret-report/summary.json
+          retention-days: 14
+          if-no-files-found: error
+
+  sast:
+    name: Semgrep static analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - name: Validate shared policy reference
+        env:
+          POLICY_REF: ${{ fromJSON(toJSON(job)).workflow_sha }}
+        run: |
+          [[ "$POLICY_REF" =~ ^[0-9a-f]{40}$ ]]
+
+      - name: Checkout application
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: source
+
+      - name: Checkout shared security policies
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: federerkristijan/ci
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          path: shared-policy
+          persist-credentials: false
+          sparse-checkout: .semgrep
+
+      - name: Run Semgrep
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -s "$GITHUB_WORKSPACE/shared-policy/.semgrep/security.yml"
+
+          mkdir -p "$RUNNER_TEMP/semgrep-raw"
+          mkdir -p "$RUNNER_TEMP/semgrep-report"
+
+          status=0
+          configs=(--config /policy/.semgrep)
+
+          if test -d "$GITHUB_WORKSPACE/source/.semgrep"; then
+            configs+=(--config /src/.semgrep)
+          fi
+
+          docker run --rm \
+            --network none \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e SEMGREP_ENABLE_VERSION_CHECK=0 \
+            -v "$GITHUB_WORKSPACE/source:/src:ro" \
+            -v "$GITHUB_WORKSPACE/shared-policy:/policy:ro" \
+            -v "$RUNNER_TEMP/semgrep-raw:/reports" \
+            -w /src \
+            semgrep/semgrep@sha256:0c0fe9fef107f51e1f5b14be4214f6763da376af817efef17e30a859671dbdf9 \
+            semgrep scan "${configs[@]}" \
+            --metrics off \
+            --strict \
+            --error \
+            --json \
+            --output /reports/results.json . \
+            > "$RUNNER_TEMP/semgrep.log" 2>&1 || status=$?
+
+          test -s "$RUNNER_TEMP/semgrep-raw/results.json"
+
+          jq -e '(.results|type=="array") and
+                 (.errors|type=="array") and
+                 (.paths.scanned|type=="array" and length>0)' \
+            "$RUNNER_TEMP/semgrep-raw/results.json" >/dev/null
+
+          jq '{
+            results: [.results[] |
+              {check_id,path,start,end,severity:.extra.severity}],
+            errors: [.errors[] | {type,code,level}]
+          }' "$RUNNER_TEMP/semgrep-raw/results.json" \
+            > "$RUNNER_TEMP/semgrep-report/results.json"
+
+          test "$status" -eq 0
+
+          jq -e '(.results|length)==0 and (.errors|length)==0' \
+            "$RUNNER_TEMP/semgrep-report/results.json" >/dev/null
+
+      - name: Upload sanitized report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sast-report
+          path: ${{ runner.temp }}/semgrep-report/results.json
+          retention-days: 14
+          if-no-files-found: error
+
+  configuration:
+    name: Trivy configuration security
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Trivy
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$(mktemp -d)"
+          asset="trivy_0.77.0_Linux-64bit.tar.gz"
+
+          curl -fsSL --retry 3 \
+            "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/$asset" \
+            -o "$asset"
+
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $asset" \
+            | sha256sum --check --strict
+
+          tar -xzf "$asset" trivy
+          sudo install -m 0755 trivy /usr/local/bin/trivy
+
+      - name: Scan infrastructure configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/trivy-report"
+
+          printf '{}\n' > "$RUNNER_TEMP/trivy-ci.yml"
+          touch "$RUNNER_TEMP/trivy-empty.ignore"
+
+          trivy --config "$RUNNER_TEMP/trivy-ci.yml" \
+            config \
+            --ignorefile "$RUNNER_TEMP/trivy-empty.ignore" \
+            --format json \
+            --output "$RUNNER_TEMP/trivy-raw.json" \
+            "$GITHUB_WORKSPACE" \
+            > "$RUNNER_TEMP/trivy.log" 2>&1
+
+          jq -e 'type=="object" and has("SchemaVersion")' \
+            "$RUNNER_TEMP/trivy-raw.json" >/dev/null
+
+          jq '{
+            results: [.Results[]? | {
+              target: .Target,
+              findings: [.Misconfigurations[]? |
+                {id:.ID,title:.Title,severity:.Severity,status:.Status}]
+            }]
+          }' "$RUNNER_TEMP/trivy-raw.json" \
+            > "$RUNNER_TEMP/trivy-report/results.json"
+
+          jq -e '[
+            .results[].findings[] |
+            select(.severity=="HIGH" or .severity=="CRITICAL") |
+            select(.status=="FAIL")
+          ] | length==0' \
+            "$RUNNER_TEMP/trivy-report/results.json" >/dev/null
+
+      - name: Upload sanitized report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: config-report
+          path: ${{ runner.temp }}/trivy-report/results.json
+          retention-days: 14
+          if-no-files-found: error
