@@ -1,68 +1,155 @@
-# Centralized shift-left CI
+# Centralized Shift-Left CI/CD
 
-Reusable, SHA-pinned GitHub Actions for personal npm/TypeScript and uv/Python repositories. Security gates cover secrets, static analysis, dependency vulnerabilities, configuration and container images, using free tools and GitHub-hosted Linux runners.
+Reusable GitHub Actions workflows for standardized code quality, application security, dependency analysis and container security across multiple repositories.
 
-## Workflows
+Designed for personal software projects using GitHub Free, with centralized security policies and immutable workflow references.
 
-| Workflow | Purpose |
-| --- | --- |
-| `typescript.yml` | Locked npm install; lint, formatting, types, tests and build |
-| `python.yml` | Locked uv install; Ruff lint/format, mypy and Pytest |
-| `security.yml` | Gitleaks full history and working tree; Semgrep CE; Trivy configuration scan |
-| `sca.yml` | CycloneDX SBOM with Syft; validate lockfile coverage; Grype vulnerability gate |
-| `container.yml` | Build an actual Docker image, scan its image SBOM, optionally export the same image |
-| `vulnerability-rescan.yml` | Fresh dependency vulnerability assessment; no deployment |
-| `validate.yml` | Validate central workflow syntax, action pins and shared Semgrep rules |
+## Architecture
 
-## Install
+Application repositories consume reusable workflows maintained in this central repository. Project-specific configuration, dependencies, tests and deployment credentials remain within their respective repositories.
 
-1. Place the contents of this repository package in the root of the local clone of `federerkristijan/ci`, including hidden directories. Review them; preserve existing license and unrelated files.
-2. Commit and push. Check the **Validate reusable workflows** Actions run. Fix any errors before connecting application repositories.
-3. Obtain the reviewed commit SHA from the central clone after the validation succeeds: `git rev-parse HEAD`. Record this full SHA.
-4. Configure every caller repository for read-only Actions permissions, require approval for all external contributors, and require full-length action SHAs. The central repository's settings do not automatically configure caller repositories.
-5. In each application repository, use the included `scripts/install-caller.py` from the central clone. It takes the reviewed central SHA as its required `--ref` argument, verifies the SHA with GitHub CLI, and writes the actual CI, nightly rescan and Dependabot configuration. Run its `--help` for options. It never replaces existing files, commits, pushes or deploys. Merge any existing CI configuration manually rather than duplicating it.
-6. Review and commit the generated configurations, then inspect a real successful Actions run and a controlled failing check. Do not configure production deployment until the gates and evidence have been verified.
+## Supported technology stacks
 
-## Application contract
+- TypeScript, JavaScript and Next.js using npm
+- Python and FastAPI using uv
+- Docker-based applications
+- Infrastructure and configuration files
 
-- npm: commit `package.json`, `package-lock.json` (lockfile version 2 or 3), and an exact Node version in `.node-version`. The real scripts `lint`, `format:check`, `typecheck`, `test` and `build` must exist; tests must be non-interactive.
-- uv: commit `pyproject.toml`, `uv.lock` and the exact Python runtime in `.python-version`. Configure Ruff, mypy and Pytest with real project targets and declare them in the dev group. Additional project-specific services and groups are not guessed.
-- Shared Semgrep baseline is committed in `.semgrep/security.yml` in this central repository. The workflow loads it at its own immutable commit, with optional additional project rules. It is a focused initial rule pack, not exhaustive SAST coverage. Review its findings and expand coverage for actual frameworks and risks.
-- The generator handles root npm and/or uv applications and a real root Dockerfile (a non-root Dockerfile can be passed explicitly). Monorepos, additional release branches, services, private registries, specialized builds and deployments require repository-specific caller configuration.
-- Project-level configuration, test suites, developer hooks, tooling configuration, ignore rules and any additional framework-specific policies remain in the application repositories. Shared workflows cannot create these correctly without inspecting the actual project.
-- A caller can use a non-root `working-directory` with the quality and dependency workflows. If calling one scanner more than once in a single workflow, adjust artifact naming to avoid collisions. The generator runs checks on every push unless explicitly given relevant release branches, on pull requests, and on demand. Nightly rescans run on the default branch at 03:37 UTC and can also be started manually.
+## Reusable workflows
 
-## Security and evidence
+| Workflow | Responsibility |
+|---|---|
+| `typescript.yml` | Dependency installation, linting, formatting, type checking, testing and builds |
+| `python.yml` | Locked dependency installation, Ruff, mypy and Pytest |
+| `security.yml` | Secret detection, static application security testing and configuration scanning |
+| `sca.yml` | SBOM generation, dependency coverage validation and vulnerability scanning |
+| `container.yml` | Container builds, image-specific SBOM generation and vulnerability scanning |
+| `vulnerability-rescan.yml` | Recurring dependency vulnerability assessments |
+| `validate.yml` | Central workflow and security policy validation |
 
-- Jobs grant only repository read access; checkout does not persist Git credentials. No shared production secret, secret inheritance, publishing, or deployment is configured.
-- The scanners and workflow actions are pinned. The tool checksums are embedded, except Syft, whose exact-version archive is verified against the checksum manifest of its immutable upstream release. Semgrep uses its Linux image digest. Vulnerability databases and Trivy configuration checks are refreshed for detection of new findings.
-- Findings or scanner failures fail the relevant jobs. Grype fails on high or critical vulnerabilities; Trivy fails on high or critical misconfigurations. Semgrep findings and errors fail; its rule pack must be reviewed against actual applications. No blanket exemptions.
-- Evidence is retained for 14 days. Secret scanner output is never uploaded; only the two scanner exit codes are recorded. Semgrep and Trivy artifacts omit source snippets, and Grype reports retain all vulnerability severities without full package metadata. SBOMs contain dependency inventory and may disclose private package names, so keep private callers private.
-- Dependabot updates workflow references weekly. Review every proposed action SHA against the official release. To update pinned CLI versions or image digests, update their corresponding verification values and test before using the new central commit. Monthly CI usage for private repositories consumes the caller account's GitHub Actions allowance.
-- The scheduled workflow scans the current default-branch source SBOM. To rescan a deployed private image or stored production SBOM, configure the actual immutable artifact and authorized read-only access in the application's repository; no such identity or access has been supplied.
+## Repository structure
 
-## Deployment
+    ci/
+    ├── .github/
+    │   └── workflows/
+    │       ├── typescript.yml
+    │       ├── python.yml
+    │       ├── security.yml
+    │       ├── sca.yml
+    │       ├── container.yml
+    │       ├── vulnerability-rescan.yml
+    │       └── validate.yml
+    ├── .semgrep/
+    │   └── security.yml
+    ├── scripts/
+    │   ├── check-pins.py
+    │   └── install-caller.py
+    └── README.md
 
-The container job can optionally export the successfully scanned image on a trusted default-branch push. Its artifact includes the local image archive, the archive checksum and the image ID. It is not a registry digest or a deployment.
+## Security tooling
 
-An actual deployment job must depend on every applicable mandatory CI job, require the exact trusted deployment event and commit, verify the artifact checksum and loaded image ID, push that same image, and deploy its resulting registry digest. Scope Infisical or GitHub credentials exclusively to that trusted deployment job. Existing independent hosting auto-deploy must be explicitly integrated; this package does not change it.
+| Tool | Responsibility |
+|---|---|
+| Gitleaks | Git history and working-tree secret detection |
+| Semgrep CE | Static application security testing |
+| Syft | CycloneDX SBOM generation |
+| Grype | Dependency and container vulnerability scanning |
+| Trivy | Infrastructure and configuration security |
+| actionlint | GitHub Actions workflow validation |
 
-## References
+## Security gates
 
-- GitHub Actions: https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows
-- GitHub job context (including the reusable workflow's own SHA): https://docs.github.com/en/actions/reference/workflows-and-actions/contexts
-- actionlint: https://github.com/rhysd/actionlint/releases/tag/v1.7.12
-- checkout: https://github.com/actions/checkout/releases/tag/v7.0.1
-- setup-node: https://github.com/actions/setup-node/releases/tag/v7.2.0
-- upload-artifact: https://github.com/actions/upload-artifact/releases/tag/v7.0.2
-- setup-uv: https://github.com/astral-sh/setup-uv/releases/tag/v10.4.0
-- Gitleaks: https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1
-- Semgrep: https://github.com/semgrep/semgrep/releases/tag/v1.190.0
-- Semgrep pinned image: https://hub.docker.com/layers/semgrep/semgrep/1.190.0/images/sha256-0c0fe9fef107f51e1f5b14be4214f6763da376af817efef17e30a859671dbdf9
-- Syft: https://github.com/anchore/syft/releases/tag/v1.58.0
-- Grype: https://github.com/anchore/grype/releases/tag/v0.124.0
-- Trivy: https://github.com/aquasecurity/trivy/releases/tag/v0.77.0
+CI fails when any mandatory check detects:
+
+- Exposed secrets
+- Static analysis findings
+- HIGH or CRITICAL dependency vulnerabilities
+- HIGH or CRITICAL infrastructure misconfigurations
+- Failing tests or builds
+- Missing or invalid SBOM evidence
+- Scanner execution errors
+
+Security reports and SBOMs are retained for 14 days. Raw secret findings are never uploaded.
+
+Semgrep uses a focused, centrally maintained baseline. Project-specific security rules can extend this baseline.
+
+## Repository integration
+
+The caller generator detects supported npm and uv applications, verifies the selected central workflow commit and creates:
+
+- `.github/workflows/ci.yml`
+- `.github/workflows/vulnerability-rescan.yml`
+
+Run `scripts/install-caller.py` from the application repository root, supplying the reviewed central repository commit SHA through `--ref`.
+
+Use `--help` to display the available configuration options.
+
+Existing workflow files are never overwritten. Monorepos and repositories requiring specialized build configuration must be integrated manually.
+
+## Application requirements
+
+### TypeScript
+
+- Committed `package-lock.json`
+- Exact Node.js version in `.node-version`
+- Configured lint, formatting, type-checking, testing and build scripts
+- Reproducible installation using `npm ci`
+
+### Python
+
+- Committed `pyproject.toml` and `uv.lock`
+- Exact interpreter version in `.python-version`
+- Ruff, mypy and Pytest configured as development dependencies
+- Reproducible installation using `uv sync --locked`
+
+### Containers
+
+- An actual application Dockerfile
+- Image-specific SBOM generation and vulnerability analysis
+- Deployment of the same successfully scanned image
+
+## Security principles
+
+- Least-privilege GitHub Actions permissions
+- Immutable commit SHA references
+- Version-pinned security tools
+- Download checksum and container digest verification
+- GitHub-hosted CI runners
+- Approval of external contributors' workflow runs
+- No production credentials in pull request workflows
+- No production secrets stored in the central repository
+- Separation of CI and deployment responsibilities
+
+## Vulnerability monitoring
+
+Vulnerability rescans run daily against refreshed vulnerability databases.
+
+Scheduled rescans perform assessments only. They do not update dependencies, create pull requests or deploy applications.
+
+Private production image rescanning requires repository-specific access to the actual deployed image or its retained SBOM.
+
+## Maintenance
+
+Dependencies, GitHub Actions references, scanner versions and security policies are maintained manually.
+
+No automated dependency-update services, update pull requests or automatic merges are configured.
+
+All updates must be reviewed, validated and pinned before being adopted by application repositories.
+
+## Deployment integration
+
+Deployment logic remains independent of the central CI repository.
+
+Application deployment workflows must depend on successful mandatory CI checks and use appropriately scoped credentials from Infisical or GitHub Secrets.
+
+Container image export is optional and disabled by default. When enabled, the exported image must pass vulnerability scanning before being consumed by deployment workflows.
+
+The central repository does not publish images, provision infrastructure or execute deployments.
 
 ## Validation status
 
-The package was statically checked for YAML syntax, shell syntax and full action pins. Real GitHub Actions execution, scanner downloads, actionlint, Semgrep rule compilation and live SBOM validation have **not yet run**. Use the central validation workflow first and then validate the workflow on actual application repositories. This is the personal profile; the professional Trivy-based profile is intentionally separate.
+Central workflow validation and successful execution in actual application repositories are required before the configuration is considered production-ready.
+
+## License
+
+See the repository's license file, if present.
