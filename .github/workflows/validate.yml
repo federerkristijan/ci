@@ -1,0 +1,76 @@
+name: Validate Reusable Workflows
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate workflows and security policies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install actionlint
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$(mktemp -d)"
+          asset="actionlint_1.7.12_linux_amd64.tar.gz"
+
+          curl -fsSL --retry 3 \
+            "https://github.com/rhysd/actionlint/releases/download/v1.7.12/$asset" \
+            -o "$asset"
+
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $asset" \
+            | sha256sum --check --strict
+
+          tar -xzf "$asset" actionlint
+          mkdir -p "$RUNNER_TEMP/ci-bin"
+          install -m 0755 actionlint "$RUNNER_TEMP/ci-bin/actionlint"
+          echo "$RUNNER_TEMP/ci-bin" >> "$GITHUB_PATH"
+
+      - name: Validate workflow syntax
+        run: actionlint -color
+
+      - name: Verify immutable action references
+        run: python3 scripts/check-pins.py
+
+      - name: Validate Python scripts
+        run: |
+          python3 -m py_compile \
+            scripts/check-pins.py \
+            scripts/install-caller.py
+
+      - name: Validate Semgrep security rules
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker run --rm \
+            --network none \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e SEMGREP_ENABLE_VERSION_CHECK=0 \
+            -v "$GITHUB_WORKSPACE/.semgrep:/rules:ro" \
+            semgrep/semgrep@sha256:0c0fe9fef107f51e1f5b14be4214f6763da376af817efef17e30a859671dbdf9 \
+            semgrep scan \
+            --validate \
+            --config /rules \
+            --metrics off
