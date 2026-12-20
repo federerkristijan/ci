@@ -1,0 +1,218 @@
+name: Container Security CI
+
+on:
+  workflow_call:
+    inputs:
+      context:
+        description: Docker build context
+        type: string
+        default: "."
+
+      dockerfile:
+        description: Dockerfile path
+        type: string
+        default: "Dockerfile"
+
+      export-image:
+        description: Export the successfully scanned image
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  container:
+    name: Container build and vulnerability scanning
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Syft
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$(mktemp -d)"
+          asset="syft_1.58.0_linux_amd64.tar.gz"
+          base="https://github.com/anchore/syft/releases/download/v1.58.0"
+
+          curl -fsSL --retry 3 "$base/$asset" -o "$asset"
+          curl -fsSL --retry 3 "$base/syft_1.58.0_checksums.txt" \
+            -o checksums.txt
+
+          awk -v file="$asset" \
+            '$2 == file || $2 == "*" file {
+              print $1 "  " file; n++
+            } END {if(n!=1) exit 1}' \
+            checksums.txt > checksum
+
+          sha256sum --check --strict checksum
+
+          tar -xzf "$asset" syft
+          mkdir -p "$RUNNER_TEMP/ci-bin"
+          install -m 0755 syft "$RUNNER_TEMP/ci-bin/syft"
+          echo "$RUNNER_TEMP/ci-bin" >> "$GITHUB_PATH"
+
+      - name: Install Grype
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$(mktemp -d)"
+          asset="grype_0.124.0_linux_amd64.tar.gz"
+
+          curl -fsSL --retry 3 \
+            "https://github.com/anchore/grype/releases/download/v0.124.0/$asset" \
+            -o "$asset"
+
+          echo "eac3d7bfde660dcf286c32da3e470e1dd957fe5fe31bf4b32967587b35fb28fe  $asset" \
+            | sha256sum --check --strict
+
+          tar -xzf "$asset" grype
+          mkdir -p "$RUNNER_TEMP/ci-bin"
+          install -m 0755 grype "$RUNNER_TEMP/ci-bin/grype"
+          echo "$RUNNER_TEMP/ci-bin" >> "$GITHUB_PATH"
+
+      - name: Build container image
+        env:
+          BUILD_CONTEXT: ${{ inputs.context }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          context="$(realpath -e -- "$GITHUB_WORKSPACE/$BUILD_CONTEXT")"
+          dockerfile="$(realpath -e -- "$GITHUB_WORKSPACE/$DOCKERFILE")"
+
+          [[ "$context" == "$GITHUB_WORKSPACE" ||
+             "$context" == "$GITHUB_WORKSPACE/"* ]]
+
+          [[ "$dockerfile" == "$GITHUB_WORKSPACE/"* &&
+             -f "$dockerfile" ]]
+
+          mkdir -p "$RUNNER_TEMP/ci-report"
+
+          docker build --pull \
+            --file "$dockerfile" \
+            --tag "ci-scan:$GITHUB_SHA" \
+            "$context"
+
+          docker image inspect \
+            --format '{{.Id}}' \
+            "ci-scan:$GITHUB_SHA" \
+            > "$RUNNER_TEMP/ci-report/image-id.txt"
+
+      - name: Generate container SBOM
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          printf '{}\n' > "$RUNNER_TEMP/syft-ci.yml"
+
+          syft -c "$RUNNER_TEMP/syft-ci.yml" \
+            scan "docker:ci-scan:$GITHUB_SHA" \
+            -o "cyclonedx-json=$RUNNER_TEMP/ci-report/sbom.cdx.json"
+
+          jq -e '.bomFormat=="CycloneDX" and
+            (.components|type=="array" and length>0)' \
+            "$RUNNER_TEMP/ci-report/sbom.cdx.json" >/dev/null
+
+      - name: Scan container vulnerabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          printf '{}\n' > "$RUNNER_TEMP/grype-ci.yml"
+
+          GRYPE_DB_AUTO_UPDATE=true \
+          GRYPE_DB_VALIDATE_AGE=true \
+            grype -c "$RUNNER_TEMP/grype-ci.yml" db update
+
+          status=0
+
+          grype -c "$RUNNER_TEMP/grype-ci.yml" \
+            "sbom:$RUNNER_TEMP/ci-report/sbom.cdx.json" \
+            --fail-on high \
+            -o json > "$RUNNER_TEMP/grype-raw.json" || status=$?
+
+          jq -e '(.matches|type=="array") and
+            (.descriptor|type=="object")' \
+            "$RUNNER_TEMP/grype-raw.json" >/dev/null
+
+          jq '{
+            matches: [.matches[] | {
+              vulnerability,
+              relatedVulnerabilities,
+              matchDetails,
+              artifact: {
+                name: .artifact.name,
+                version: .artifact.version,
+                type: .artifact.type
+              }
+            }],
+            database: .descriptor.db
+          }' "$RUNNER_TEMP/grype-raw.json" \
+            > "$RUNNER_TEMP/ci-report/grype.json"
+
+          exit "$status"
+
+      - name: Upload container security reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: container-sbom-and-scan
+          path: ${{ runner.temp }}/ci-report/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Export verified container image
+        if: >-
+          ${{
+            success() &&
+            inputs.export-image &&
+            github.event_name == 'push' &&
+            github.ref == format('refs/heads/{0}',
+              github.event.repository.default_branch)
+          }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/ci-image"
+
+          actual_id="$(docker image inspect \
+            --format '{{.Id}}' "ci-scan:$GITHUB_SHA")"
+
+          test "$actual_id" = \
+            "$(cat "$RUNNER_TEMP/ci-report/image-id.txt")"
+
+          docker save "ci-scan:$GITHUB_SHA" | gzip -n \
+            > "$RUNNER_TEMP/ci-image/image.tar.gz"
+
+          cp "$RUNNER_TEMP/ci-report/image-id.txt" \
+            "$RUNNER_TEMP/ci-image/image-id.txt"
+
+          cd "$RUNNER_TEMP/ci-image"
+          sha256sum image.tar.gz > image.tar.gz.sha256
+
+      - name: Upload verified container image
+        if: >-
+          ${{
+            success() &&
+            inputs.export-image &&
+            github.event_name == 'push' &&
+            github.ref == format('refs/heads/{0}',
+              github.event.repository.default_branch)
+          }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scanned-image
+          path: ${{ runner.temp }}/ci-image/
+          retention-days: 14
+          if-no-files-found: error
