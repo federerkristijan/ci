@@ -1,0 +1,62 @@
+name: TypeScript CI
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Application directory
+        type: string
+        default: "."
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Code quality and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate project
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          test -f package.json
+          test -f package-lock.json
+          test -f .node-version
+          grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+$' .node-version
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ${{ inputs.working-directory }}/.node-version
+          package-manager-cache: false
+
+      - name: Install dependencies
+        working-directory: ${{ inputs.working-directory }}
+        run: npm ci --no-audit --no-fund
+
+      - name: Lint
+        working-directory: ${{ inputs.working-directory }}
+        run: npm run lint
+
+      - name: Check formatting
+        working-directory: ${{ inputs.working-directory }}
+        run: npm run format:check
+
+      - name: Type check
+        working-directory: ${{ inputs.working-directory }}
+        run: npm run typecheck
+
+      - name: Run tests
+        working-directory: ${{ inputs.working-directory }}
+        run: npm run test
+
+      - name: Build
+        working-directory: ${{ inputs.working-directory }}
+        run: npm run build
