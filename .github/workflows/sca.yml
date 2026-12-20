@@ -1,0 +1,250 @@
+name: Dependency Security CI
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Application directory
+        type: string
+        default: "."
+
+permissions:
+  contents: read
+
+jobs:
+  sca:
+    name: SBOM and vulnerability scanning
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate project
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          test -f package-lock.json || test -f uv.lock
+
+      - name: Install Syft
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$(mktemp -d)"
+          asset="syft_1.58.0_linux_amd64.tar.gz"
+          base="https://github.com/anchore/syft/releases/download/v1.58.0"
+
+          curl -fsSL --retry 3 "$base/$asset" -o "$asset"
+          curl -fsSL --retry 3 "$base/syft_1.58.0_checksums.txt" \
+            -o checksums.txt
+
+          awk -v file="$asset" \
+            '$2 == file || $2 == "*" file {
+              print $1 "  " file; n++
+            } END {if(n!=1) exit 1}' \
+            checksums.txt > checksum
+
+          sha256sum --check --strict checksum
+
+          tar -xzf "$asset" syft
+          mkdir -p "$RUNNER_TEMP/ci-bin"
+          install -m 0755 syft "$RUNNER_TEMP/ci-bin/syft"
+          echo "$RUNNER_TEMP/ci-bin" >> "$GITHUB_PATH"
+
+      - name: Install Grype
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$(mktemp -d)"
+          asset="grype_0.124.0_linux_amd64.tar.gz"
+
+          curl -fsSL --retry 3 \
+            "https://github.com/anchore/grype/releases/download/v0.124.0/$asset" \
+            -o "$asset"
+
+          echo "eac3d7bfde660dcf286c32da3e470e1dd957fe5fe31bf4b32967587b35fb28fe  $asset" \
+            | sha256sum --check --strict
+
+          tar -xzf "$asset" grype
+          mkdir -p "$RUNNER_TEMP/ci-bin"
+          install -m 0755 grype "$RUNNER_TEMP/ci-bin/grype"
+          echo "$RUNNER_TEMP/ci-bin" >> "$GITHUB_PATH"
+
+      - name: Generate CycloneDX SBOM
+        working-directory: ${{ inputs.working-directory }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/ci-report"
+          printf '{}\n' > "$RUNNER_TEMP/syft-ci.yml"
+
+          SYFT_JAVASCRIPT_INCLUDE_DEV_DEPENDENCIES=true \
+            syft -c "$RUNNER_TEMP/syft-ci.yml" \
+            scan "dir:$PWD" \
+            --exclude './.git/**' \
+            -o "cyclonedx-json=$RUNNER_TEMP/ci-report/sbom.cdx.json"
+
+      - name: Validate SBOM
+        working-directory: ${{ inputs.working-directory }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sbom="$RUNNER_TEMP/ci-report/sbom.cdx.json"
+
+          jq -e '.bomFormat=="CycloneDX" and
+            (.components|type=="array" and length>0)' \
+            "$sbom" >/dev/null
+
+          if test -f package-lock.json; then
+            jq -e 'any(.components[]; (.purl//"")|
+              startswith("pkg:npm/"))' "$sbom" >/dev/null
+          fi
+
+          if test -f uv.lock; then
+            jq -e 'any(.components[]; (.purl//"")|
+              startswith("pkg:pypi/"))' "$sbom" >/dev/null
+          fi
+
+          python3 - "$sbom" <<'PYTHON'
+          import json
+          import pathlib
+          import re
+          import sys
+          import tomllib
+          from urllib.parse import unquote
+
+          def normalize(name):
+              return re.sub(r"[-_.]+", "-", name).lower()
+
+          components = json.loads(
+              pathlib.Path(sys.argv[1]).read_text()
+          )["components"]
+
+          observed = {"npm": set(), "pypi": set()}
+          expected = {"npm": set(), "pypi": set()}
+
+          for component in components:
+              purl = component.get("purl", "").split("?")[0].split("#")[0]
+
+              if not purl.startswith("pkg:") or "@" not in purl:
+                  continue
+
+              ecosystem, _, name_version = purl[4:].partition("/")
+
+              if ecosystem not in observed:
+                  continue
+
+              name, version = map(
+                  unquote, name_version.rsplit("@", 1)
+              )
+
+              if ecosystem == "pypi":
+                  name = normalize(name)
+
+              observed[ecosystem].add((name, version))
+
+          if pathlib.Path("package-lock.json").is_file():
+              lock = json.loads(
+                  pathlib.Path("package-lock.json").read_text()
+              )
+
+              if not isinstance(lock.get("packages"), dict):
+                  sys.exit("Unsupported npm lockfile format.")
+
+              for location, package in lock["packages"].items():
+                  if (
+                      "node_modules/" not in location
+                      or package.get("link")
+                      or not package.get("version")
+                  ):
+                      continue
+
+                  if str(package.get("resolved", "")).startswith("file:"):
+                      continue
+
+                  name = package.get("name") or location.rsplit(
+                      "node_modules/", 1
+                  )[-1]
+
+                  expected["npm"].add((name, package["version"]))
+
+          if pathlib.Path("uv.lock").is_file():
+              lock = tomllib.loads(pathlib.Path("uv.lock").read_text())
+
+              for package in lock.get("package", []):
+                  if any(
+                      key in package.get("source", {})
+                      for key in ("editable", "virtual", "directory")
+                  ):
+                      continue
+
+                  expected["pypi"].add((
+                      normalize(package["name"]),
+                      package["version"]
+                  ))
+
+          for ecosystem, packages in expected.items():
+              missing = packages - observed[ecosystem]
+
+              if missing:
+                  sys.exit(
+                      f"Incomplete SBOM: {len(missing)} "
+                      f"locked {ecosystem} dependencies missing."
+                  )
+
+          print("SBOM dependency coverage verified.")
+          PYTHON
+
+      - name: Scan vulnerabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          printf '{}\n' > "$RUNNER_TEMP/grype-ci.yml"
+
+          GRYPE_DB_AUTO_UPDATE=true \
+          GRYPE_DB_VALIDATE_AGE=true \
+            grype -c "$RUNNER_TEMP/grype-ci.yml" db update
+
+          status=0
+
+          grype -c "$RUNNER_TEMP/grype-ci.yml" \
+            "sbom:$RUNNER_TEMP/ci-report/sbom.cdx.json" \
+            --fail-on high \
+            -o json > "$RUNNER_TEMP/grype-raw.json" || status=$?
+
+          jq -e '(.matches|type=="array") and
+            (.descriptor|type=="object")' \
+            "$RUNNER_TEMP/grype-raw.json" >/dev/null
+
+          jq '{
+            matches: [.matches[] | {
+              vulnerability,
+              relatedVulnerabilities,
+              matchDetails,
+              artifact: {
+                name: .artifact.name,
+                version: .artifact.version,
+                type: .artifact.type
+              }
+            }],
+            database: .descriptor.db
+          }' "$RUNNER_TEMP/grype-raw.json" \
+            > "$RUNNER_TEMP/ci-report/grype.json"
+
+          exit "$status"
+
+      - name: Upload SBOM and vulnerability report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependency-sbom-and-scan
+          path: ${{ runner.temp }}/ci-report/
+          retention-days: 14
+          if-no-files-found: error
